@@ -120,6 +120,38 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(service['metadata']['interface'], '2001:db8::2')
 
 
+def cm_socks_config():
+    """Exactly what CHIMOOO/cm-socks writes to /etc/gost-auto/config.json (no metrics block)."""
+    def svc(port, addr, source, family):
+        return {'name': f'socks-{port}', 'addr': f'{addr}:{port}',
+                'handler': {'type': 'socks5', 'auth': {'username': 'olduser', 'password': 'dummy-old'}},
+                'listener': {'type': 'tcp'}, 'metadata': {'interface': source}, 'resolver': family}
+    return {'services': [svc(31234, '0.0.0.0', '172.16.0.5', 'ipv4'), svc(31235, '[2001:db8::7]', '2001:db8::7', 'ipv6')],
+            'resolvers': [{'name': f, 'nameservers': [{'addr': '1.1.1.1:53', 'only': f}, {'addr': '8.8.8.8:53', 'only': f}]}
+                          for f in ('ipv4', 'ipv6')]}
+
+
+class LegacyTests(unittest.TestCase):
+    def test_cm_socks_proxies_are_managed_and_get_vless_users(self):
+        config = cm_socks_config()
+        found = cm.infos(config)
+        self.assertEqual([(i['name'], i['ip'], i['port']) for i in found],
+                         [('socks-31234', '172.16.0.5', 31234), ('socks-31235', '2001:db8::7', 31235)])
+        cm.ensure_metrics(config)
+        self.assertEqual(config['metrics'], {'addr': '127.0.0.1:19090', 'path': '/metrics'})
+        built = vless.build(vless.sync_users(dict(STATE), found), found)
+        hops = [o['settings']['servers'][0]['address'] for o in built['outbounds'][1:]]
+        self.assertEqual(hops, ['127.0.0.1', '2001:db8::7'])
+
+    def test_installer_takes_over_only_cm_socks(self):
+        text = (Path(__file__).resolve().parents[1] / 'install.sh').read_text(encoding='utf-8')
+        self.assertIn("grep -q 'CHIMOOO/cm-socks' /usr/local/bin/cm", text)
+        self.assertIn('/usr/local/bin/cm 已属于其他程序，未覆盖', text)
+        # The old command is backed up only after `cm init` succeeded, right before it is replaced.
+        self.assertLess(text.index('python3 /opt/cm/cm.py init'), text.index('install -m 700 /usr/local/bin/cm "$LEGACY_BACKUP"'))
+        self.assertLess(text.index('"$LEGACY_BACKUP"'), text.index("cat > /usr/local/bin/cm <<'CLI'"))
+
+
 class DeployTests(unittest.TestCase):
     def run_deploy(self, services, mode, yes=False, tty=False):
         config = {'services': copy.deepcopy(services)}

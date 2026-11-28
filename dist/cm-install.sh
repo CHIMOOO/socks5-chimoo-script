@@ -1605,9 +1605,16 @@ if ! command -v python3 >/dev/null || ! command -v curl >/dev/null || ! command 
 fi
 python3 -c 'import sys; assert sys.version_info >= (3,9), "需要 Python 3.9+"'
 python3 -m py_compile "$SOURCE/cm.py" "$SOURCE/common.py" "$SOURCE/monitor.py" "$SOURCE/vless.py"
+# 旧版 cm-socks 面板（CHIMOOO/cm-socks）也叫 cm，用同一份 /etc/gost-auto/config.json：备份后接管。
+LEGACY_CM=0
 if [[ -e /usr/local/bin/cm ]] && ! grep -q '/opt/cm/cm.py' /usr/local/bin/cm; then
-    echo '/usr/local/bin/cm 已属于其他程序，未覆盖'
-    exit 1
+    if grep -q 'CHIMOOO/cm-socks' /usr/local/bin/cm; then
+        LEGACY_CM=1
+        echo '检测到旧版 cm-socks 面板：沿用 /etc/gost-auto 里的代理，旧的 cm 备份后由新面板接管。'
+    else
+        echo '/usr/local/bin/cm 已属于其他程序，未覆盖'
+        exit 1
+    fi
 fi
 
 # Keep the previous application files if an in-place installation fails.
@@ -1666,6 +1673,12 @@ UNIT
 chmod 644 /etc/systemd/system/cm-monitor.service
 systemctl daemon-reload
 python3 /opt/cm/cm.py init
+if [[ $LEGACY_CM == 1 ]]; then
+    LEGACY_BACKUP=/etc/cm/backups/cm-socks-$(date +%Y%m%d-%H%M%S)
+    install -d -m 700 /etc/cm/backups
+    install -m 700 /usr/local/bin/cm "$LEGACY_BACKUP"
+    echo "旧的 cm-socks 面板已备份到 $LEGACY_BACKUP"
+fi
 cat > /usr/local/bin/cm <<'CLI'
 #!/bin/sh
 exec /usr/bin/python3 /opt/cm/cm.py "$@"
