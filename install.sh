@@ -1,11 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+# 部署方式：--all = SOCKS5 + VLESS（已有 SOCKS5 的只补上 VLESS），--socks5，--vless；不带时交互选择。
+MODE=''
+MENU=1
+YES=0
+for arg in "$@"; do
+    case $arg in
+        --all) MODE=all ;;
+        --socks5) MODE=socks5 ;;
+        --vless) MODE=vless ;;
+        --yes) YES=1 ;;
+        --no-menu) MENU=0 ;;
+        *) echo "未知参数：$arg（可用：--all / --socks5 / --vless / --yes / --no-menu）"; exit 1 ;;
+    esac
+done
 [[ ${EUID} -eq 0 ]] || { echo '请使用 sudo bash install.sh'; exit 1; }
 command -v systemctl >/dev/null || { echo '需要使用 systemd 的 Debian/Ubuntu 服务器'; exit 1; }
 [[ -d /run/systemd/system ]] || { echo 'systemd 未运行，不能安装服务'; exit 1; }
 SOURCE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-for f in cm.py common.py monitor.py; do
+for f in cm.py common.py monitor.py vless.py; do
     [[ -f "$SOURCE/$f" ]] || { echo "缺少 $f，请上传整个目录或使用 dist/cm-install.sh"; exit 1; }
 done
 
@@ -15,7 +29,7 @@ if ! command -v python3 >/dev/null || ! command -v curl >/dev/null || ! command 
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 curl ca-certificates iproute2
 fi
 python3 -c 'import sys; assert sys.version_info >= (3,9), "需要 Python 3.9+"'
-python3 -m py_compile "$SOURCE/cm.py" "$SOURCE/common.py" "$SOURCE/monitor.py"
+python3 -m py_compile "$SOURCE/cm.py" "$SOURCE/common.py" "$SOURCE/monitor.py" "$SOURCE/vless.py"
 if [[ -e /usr/local/bin/cm ]] && ! grep -q '/opt/cm/cm.py' /usr/local/bin/cm; then
     echo '/usr/local/bin/cm 已属于其他程序，未覆盖'
     exit 1
@@ -51,7 +65,7 @@ trap rollback ERR
 systemctl stop cm-monitor >/dev/null 2>&1 || true
 install -d -m 755 /opt/cm
 install -d -m 700 /etc/cm /var/lib/cm
-install -m 644 "$SOURCE/cm.py" "$SOURCE/common.py" "$SOURCE/monitor.py" /opt/cm/
+install -m 644 "$SOURCE/cm.py" "$SOURCE/common.py" "$SOURCE/monitor.py" "$SOURCE/vless.py" /opt/cm/
 cat > /etc/systemd/system/cm-monitor.service <<'UNIT'
 [Unit]
 Description=CM GOST monthly traffic and read-only query
@@ -84,6 +98,29 @@ CLI
 chmod 755 /usr/local/bin/cm
 trap - ERR
 echo '安装完成：cm 打开面板，cm --help 查看命令。'
-if [[ ${1:-} != --no-menu ]] && [[ -r /dev/tty ]]; then
+if [[ -z $MODE && $MENU == 1 && -r /dev/tty ]]; then
+    echo '部署方式：'
+    echo ' 1. 一键部署：SOCKS5 + VLESS（已有 SOCKS5 的只补上 VLESS）'
+    echo ' 2. 只部署 SOCKS5'
+    echo ' 3. 只部署 VLESS（SOCKS5 只在本机监听，对外只有 VLESS）'
+    echo ' 0. 先不部署，打开面板'
+    read -r -p '请选择 [1]：' CHOICE < /dev/tty || CHOICE=0
+    case ${CHOICE:-1} in
+        1) MODE=all ;;
+        2) MODE=socks5 ;;
+        3) MODE=vless ;;
+        *) MODE='' ;;
+    esac
+fi
+if [[ -n $MODE ]]; then
+    ARGS=(deploy --mode "$MODE")
+    if [[ $YES == 1 ]]; then ARGS+=(--yes); fi
+    if [[ -r /dev/tty ]]; then
+        /usr/local/bin/cm "${ARGS[@]}" < /dev/tty
+    else
+        /usr/local/bin/cm "${ARGS[@]}"
+    fi
+    echo '部署完成。以后输入 cm 打开面板；cm vless links 再看 VLESS 链接。'
+elif [[ $MENU == 1 && -r /dev/tty ]]; then
     /usr/local/bin/cm < /dev/tty
 fi

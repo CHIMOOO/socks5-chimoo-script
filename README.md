@@ -1,6 +1,6 @@
 # CM · GOST 轻量管理面板
 
-在服务器输入 **`cm`**，通过中文菜单管理 GOST SOCKS5 代理和每个出口 IP 的周期流量。
+在服务器输入 **`cm`**，通过中文菜单管理 GOST SOCKS5 代理、VLESS 加密入口和每个出口 IP 的周期流量。
 
 - 已有 GOST 3 就沿用；未安装时下载官方 **v3.3.0**，验证固定 SHA256 后安装。
 - 兼容原脚本的 `/etc/gost-auto/config.json` 和 `gost.service`，保留已有账号、端口和出口配置。
@@ -10,6 +10,7 @@
 - 查看和修改指定代理，测试实际出口，查看代理链接。
 - 单个 Python 监控进程，每 60 秒采集 GOST 指标，SQLite 按北京时间保存每日累计，按自定义月周期查询。
 - 终端按 IP 查询；浏览器页面与只读 JSON API；默认本机访问，可配置独立端口的 HTTPS 查询。
+- **VLESS + REALITY + Vision 加密入口**（Xray）：每条 SOCKS5 代理配一个 VLESS 用户，出口 IP 和流量统计不变。三种部署方式：一键部署（SOCKS5 + VLESS）、只部署 SOCKS5、只部署 VLESS。
 
 ## 安装
 
@@ -22,6 +23,26 @@
 ```bash
 curl -fsSLo cm-install.sh https://raw.githubusercontent.com/CHIMOOO/socks5-chimoo-script/main/dist/cm-install.sh && sudo bash cm-install.sh
 ```
+
+安装完会让你选部署方式（直接回车 = 1）：
+
+```text
+部署方式：
+ 1. 一键部署：SOCKS5 + VLESS（已有 SOCKS5 的只补上 VLESS）
+ 2. 只部署 SOCKS5
+ 3. 只部署 VLESS（SOCKS5 只在本机监听，对外只有 VLESS）
+ 0. 先不部署，打开面板
+```
+
+也可以直接带参数，不用选：
+
+```bash
+sudo bash cm-install.sh --all      # 一键部署；已经有 SOCKS5 的服务器就是补上 VLESS
+sudo bash cm-install.sh --socks5   # 只部署 SOCKS5（和以前一样）
+sudo bash cm-install.sh --vless    # 只部署 VLESS；已有对外的 SOCKS5 会改成只在本机，要确认（无人值守加 --yes）
+```
+
+部署 VLESS 后会打出每条代理的 `vless://` 链接，记得在云安全组 / 防火墙放行 **TCP 443**。说明见下面「VLESS 加密入口」。
 
 也可以手动上传：
 
@@ -55,11 +76,13 @@ CM_SETUP
 sudo bash install.sh
 ```
 
-无人值守安装，只初始化服务、不进入菜单：
+无人值守安装，只初始化服务、不进入菜单、不部署：
 
 ```bash
 sudo bash install.sh --no-menu
 ```
+
+`install.sh` 同样认 `--all`、`--socks5`、`--vless`、`--yes`。
 
 安装缺少的系统工具可能执行 `apt-get`。首次安装、再次安装及配置变更会重启 GOST，现有连接短暂中断。普通打开菜单和查询不会重启。
 
@@ -89,6 +112,7 @@ sudo bash install.sh --no-menu
  9. 配置查询端口    10. 测试代理出口
 11. 启停 GOST       12. 状态与资源占用
 13. 设置周期起始日  14. 旧版整月流量
+15. VLESS 加密入口  16. 一键部署
  0. 退出
 ```
 
@@ -131,6 +155,17 @@ cm test 41121
 cm service stop
 cm service start
 cm service restart
+
+cm deploy                     # 一键部署：SOCKS5 + VLESS
+cm deploy --mode socks5
+cm deploy --mode vless --yes
+cm vless                      # VLESS 状态
+cm vless setup                # 部署 / 更新；--port 8443、--sni 域名 可选
+cm vless links                # 每条代理的完整 vless:// 链接
+cm vless links 41101
+cm vless rotate 41101         # 给这一条换 UUID，旧链接马上失效
+cm vless off                  # 停用；密钥和 UUID 保留
+cm edit 41101 --entry local   # SOCKS5 改成只在本机，外面只能经 VLESS 连
 ```
 
 `--source` 只接受扫描到的现有同族 IP。`--password` 通过终端隐藏输入，不接受明文密码参数。测试代理时，凭据通过 curl 标准输入传递，不放进命令参数。完整代理链接仅在显式请求时显示，不输出到日志。
@@ -145,6 +180,26 @@ cm public-ip                 # 自动重新探测
 ```
 
 此操作仅影响展示地址，不修改绑定或路由。
+
+## VLESS 加密入口
+
+明文 SOCKS5 跨境容易被识别、封 IP，账号密码和目标域名也是明文。VLESS 入口把这一段换成加密的：
+
+```text
+客户端 --VLESS + REALITY + Vision--> 服务器 :443（Xray）--本机 SOCKS5--> GOST 代理 --> 出口 IP
+```
+
+- **每条 SOCKS5 代理一个 VLESS 用户（UUID）**，Xray 按用户把流量交给对应的 GOST 代理。出口 IP 不变，「每 IP 周期流量」照常统计。
+- 所有代理共用一个入口端口（默认 443），用 UUID 区分。链接示例：`vless://UUID@服务器IP:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.logitech.com&fp=chrome&pbk=公钥&sid=shortId&type=tcp#名字`。v2rayN、Clash Verge（Mihomo）等能直接导入。
+- 伪装站默认 `www.logitech.com`，部署时从服务器检查它支持 TLS 1.3 和 HTTP/2；换别的用 `--sni`，要选国内打得开、和服务器同地区的大站，别用 Google、Cloudflare。
+- 入口端口尽量用 443；443 被网站占了就用 `--port 8443` 之类，Xray 会提示非 443 端口更容易被封。
+- Xray 下载官方 **v26.11.9**，验证固定 SHA256 后装到 `/usr/local/bin/cm-xray`，不碰服务器上已有的 `xray`。
+- 服务 `cm-xray.service`：配置 `/etc/cm/xray.json` 只有 root 能读，由 systemd 从标准输入交给 Xray；Xray 以临时用户运行，只多一个绑定低端口的权限。不写访问日志。
+- 经 VLESS 访问内网地址、服务器自己（包括解析到这些地址的域名）一律拦下；UDP 也拦下（GOST 代理只走 TCP，浏览器的 QUIC 会退回 TCP）。
+- 改代理（生成、修改端口 / 出口 / 账号、删除）后 VLESS 自动跟上，已有链接不变；新代理自动配新 UUID。VLESS 开着时不能删最后一条代理，先 `cm vless off`。
+- 只部署 VLESS 时，SOCKS5 只听 `127.0.0.1`，外面连不上。已有对外 SOCKS5 的服务器选「只部署 VLESS」，会先把 VLESS 开起来，再把 SOCKS5 改成只在本机；还在直接用 SOCKS5 的客户端会断开。只想补上 VLESS 选一键部署。
+- 脚本不改防火墙：自己在云安全组和防火墙放行入口端口；客户端都换成 VLESS 后，可以关掉 SOCKS5 端口，或 `cm edit 选择器 --entry local`。
+- UUID 相当于密码：`cm vless links` 才显示完整链接；泄露了用 `cm vless rotate` 换掉。
 
 ## 流量采集与查询
 
@@ -252,9 +307,13 @@ cm web --port 19091
 | `/etc/cm/query-token` | 对外查询密码，权限 600 |
 | `/etc/cm/tls/` | 查询服务证书副本 |
 | `/etc/cm/backups/` | 应用配置前的配置/服务备份 |
+| `/etc/cm/vless.json` | VLESS 密钥、shortId、每条代理的 UUID，权限 600 |
+| `/etc/cm/xray.json` | Xray 配置（含到 GOST 的本机账号），权限 600 |
+| `/usr/local/bin/cm-xray` | Xray 程序 |
 | `/var/lib/cm/traffic.sqlite` | 持久化每日累计、旧整月记录及采样基线 |
 | `gost.service` | 单进程、多代理 GOST |
 | `cm-monitor.service` | 一个 Python 进程：采集 + 只读查询 |
+| `cm-xray.service` | VLESS 入口（Xray），只在部署了 VLESS 时有 |
 
 监控使用一个有界查询线程，慢查询连接不会阻塞采集；没有为每个 IP 启动一个进程。监控进程受 systemd 文件系统写保护约束，仅 `/var/lib/cm` 可写。额外内存与指标数量有关，请用 `cm status` 实测，不承诺固定占用。
 
@@ -296,6 +355,12 @@ bash -n dist/cm-install.sh
 python3 tests/integration_gost.py /path/to/gost
 ```
 
+VLESS 集成测试用真实 Xray 和 GOST：客户端经 VLESS + REALITY 连到生成的 Xray 配置，再经 GOST 出去；要能上网（伪装站检查和出口 IP 查询）：
+
+```bash
+python3 tests/integration_vless.py /path/to/xray /path/to/gost
+```
+
 项目不包含真实代理密码；测试使用虚拟凭据。正式机的 systemd 安装、IPv6 公网路由和证书部署需要在目标服务器验证。
 
-当前已验证：25 项自动测试；真实 GOST 3.3.0 的 IPv4/IPv6 TCP、SOCKS5 UDP、重启累计和 HTTPS 查询鉴权；1280px/375px 浏览器布局及周期切换。WSL Linux 小流量测试中监控进程 RSS 约 26 MiB，仅作参考，不含 GOST 本身，也不代表长期大流量或大量客户端的占用。
+当前已验证：39 项自动测试；真实 Xray 26.11.9 + GOST 3.3.0 的 VLESS 链路（生成的配置通过 `xray -test`、经 VLESS 上网、内网和指向本机的域名被拦、错误 UUID 被拒、GOST 照常计流量），systemd 下的 `cm-xray.service` 和安装器的部署选择还要在真服务器上验证；真实 GOST 3.3.0 的 IPv4/IPv6 TCP、SOCKS5 UDP、重启累计和 HTTPS 查询鉴权；1280px/375px 浏览器布局及周期切换。WSL Linux 小流量测试中监控进程 RSS 约 26 MiB，仅作参考，不含 GOST 本身，也不代表长期大流量或大量客户端的占用。

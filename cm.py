@@ -22,16 +22,24 @@ import tempfile
 import time
 from urllib.parse import quote
 import urllib.request
+import zipfile
 
 from common import CONFIG, SETTINGS, TOKEN, UNIT, LEGACY_DATABASE, atomic_write, read_json, write_json
 import monitor
+import vless
 
-VERSION = '0.1.0'
+VERSION = '0.2.0'
 GOST_VERSION = '3.3.0'
 DIGESTS = {
     'amd64': '676fb7f78d267b6ae73df719c0c7f2b565dde7147da935cfafbc1e1da558b6d5',
     'arm64': 'd03699e3f385d4ff5dad68046712adfcc7515325a064d2ab046e0bece30f8f8f',
 }
+ARCH = {'x86_64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64'}
+DEPLOY_CHOICES = '''部署方式：
+ 1. 一键部署：SOCKS5 + VLESS（已有 SOCKS5 的只补上 VLESS）
+ 2. 只部署 SOCKS5
+ 3. 只部署 VLESS（SOCKS5 只在本机监听，对外只有 VLESS）'''
+DEPLOY_MODES = {'1': 'all', '2': 'socks5', '3': 'vless'}
 
 
 def run(args, check=True, data=None):
@@ -46,19 +54,23 @@ def active(name):
     return run(['systemctl', 'is-active', name], check=False) == 'active'
 
 
+def download(url, target):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(url, timeout=60) as response, target.open('wb') as out:
+        shutil.copyfileobj(response, out)
+
+
 def ensure_gost():
     binary = shutil.which('gost')
     if not binary:
-        arch = {'x86_64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64'}.get(platform.machine())
+        arch = ARCH.get(platform.machine())
         if arch is None:
             raise RuntimeError('自动安装只支持 amd64/arm64；请先手动安装 GOST 3')
         print('未找到 GOST，下载并校验 GOST ' + GOST_VERSION)
         url = f'https://github.com/go-gost/gost/releases/download/v{GOST_VERSION}/gost_{GOST_VERSION}_linux_{arch}.tar.gz'
         with tempfile.TemporaryDirectory(prefix='cm-gost-') as folder:
             archive = Path(folder, 'gost.tar.gz')
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open(url, timeout=60) as response, archive.open('wb') as out:
-                shutil.copyfileobj(response, out)
+            download(url, archive)
             if hashlib.sha256(archive.read_bytes()).hexdigest() != DIGESTS[arch]:
                 raise RuntimeError('GOST SHA256 校验失败，未安装')
             with tarfile.open(archive) as tar:
@@ -174,7 +186,7 @@ def restore(path, old):
     if old is None:
         path.unlink(missing_ok=True)
     else:
-        atomic_write(path, old, 0o644 if path == UNIT else 0o600)
+        atomic_write(path, old, 0o644 if path.suffix == '.service' else 0o600)
 
 
 def apply_config(config, binary=None):
@@ -182,8 +194,11 @@ def apply_config(config, binary=None):
     ensure_metrics(config)
     new_mapping = mapping(config)
     settings = read_json(SETTINGS)
-    old = {p: p.read_text() if p.exists() else None for p in (CONFIG, SETTINGS, UNIT)}
+    vless_on = bool(vless_state().get('enabled'))
+    paths = (CONFIG, SETTINGS, UNIT) + ((vless.STATE, vless.XRAY_CONFIG) if vless_on else ())
+    old = {p: p.read_text() if p.exists() else None for p in paths}
     gost_running, monitor_running = active('gost'), active('cm-monitor')
+    xray_running = vless_on and active(vless.SERVICE)
     existing_command = run(['systemctl', 'show', 'gost', '-p', 'ExecStart', '--value'], check=False)
     if existing_command and str(CONFIG) not in existing_command:
         raise RuntimeError('已有 gost.service 使用另一份配置。未接管，请先迁移到 /etc/gost-auto/config.json')
@@ -227,6 +242,9 @@ WantedBy=multi-user.target
         time.sleep(1)
         if not active('cm-monitor'):
             raise RuntimeError('监控服务启动失败')
+        if vless_on:
+            # Proxies added/removed/re-credentialed: VLESS users and their SOCKS5 hops follow.
+            write_vless(config, vless_state())
         run(['systemctl', 'enable', 'gost', 'cm-monitor'])
     except Exception:
         for path, content in old.items():
@@ -235,6 +253,8 @@ WantedBy=multi-user.target
         run(['systemctl', 'restart' if gost_running else 'stop', 'gost'], check=False)
         if monitor_running:
             run(['systemctl', 'restart', 'cm-monitor'], check=False)
+        if vless_on:
+            run(['systemctl', 'restart' if xray_running else 'stop', vless.SERVICE], check=False)
         raise
     print('配置已应用；原文件备份：' + str(folder))
 
@@ -295,7 +315,8 @@ def show(selector=None, reveal=False):
         info = service_info(service)
         if not info:
             continue
-        print(f'{info["name"]} | 入口 {endpoint(info, settings)} | 出口 {info["ip"]} | 用户 {info["auth"]["username"]}')
+        entry = endpoint(info, settings) + ('（只在本机，经 VLESS 连）' if vless.is_local(info) else '')
+        print(f'{info["name"]} | 入口 {entry} | 出口 {info["ip"]} | 用户 {info["auth"]["username"]}')
         if reveal:
             auth = info['auth']
             print('socks5://' + quote(auth['username'], safe='') + ':' + quote(auth['password'], safe='') + '@' + endpoint(info, settings))
@@ -330,7 +351,7 @@ def generate(args):
     if args.reset:
         used -= {service_info(s)['port'] for s in managed}
     used |= {service_info(s)['port'] for s in keep if service_info(s)}
-    used |= {19090, read_json(SETTINGS)['port']}
+    used |= {19090, read_json(SETTINGS)['port']} | vless_ports()
     shared = credentials(True) if args.shared else None
     for ip in targets:
         if any(service_info(s) and service_info(s)['ip'] == ip for s in keep):
@@ -351,7 +372,10 @@ def generate(args):
             if port is None:
                 raise ValueError('没有可用端口')
         used.add(port)
-        listen = '0.0.0.0' if is4 or args.entry == 'ipv4' else '[' + ip + ']'
+        if args.entry == 'local':
+            listen = '127.0.0.1'
+        else:
+            listen = '0.0.0.0' if is4 or args.entry == 'ipv4' else '[' + ip + ']'
         family = 'ipv4' if is4 else 'ipv6'
         # Stable identity survives port edits; regenerated proxies get a new ID.
         keep.append(dict(name='cm-' + secrets.token_hex(6), addr=f'{listen}:{port}',
@@ -380,11 +404,13 @@ def edit(args):
     port = args.port or before['port']
     if not 1 <= port <= 65535:
         raise ValueError('端口必须为 1..65535')
-    if port != before['port'] and (port in occupied_ports() or port in (19090, read_json(SETTINGS)['port'])):
-        raise ValueError('端口已占用或为监控保留端口')
+    if port != before['port'] and (port in occupied_ports() or port in {19090, read_json(SETTINGS)['port']} | vless_ports()):
+        raise ValueError('端口已占用，或是监控、VLESS 用的端口')
     host = before['host']
     if args.entry == 'ipv4':
         host = '0.0.0.0'
+    elif args.entry == 'local':
+        host = '127.0.0.1'
     elif args.entry == 'ipv6' or ':' in host:
         if ipaddress.ip_address(ip).version != 6:
             raise ValueError('IPv6 入口需要 IPv6 出口服务')
@@ -425,6 +451,208 @@ def test_proxies(selector=None):
             print(f'{i["name"]} {i["ip"]} -> {actual}：{verdict}')
         except (RuntimeError, ValueError):
             print(i['name'] + '：验证失败，请检查地址、路由、防火墙和上游网络')
+
+
+def infos(config):
+    return [i for s in config.get('services', []) if (i := service_info(s))]
+
+
+def vless_state():
+    # Read directly (not via read_json) so it stays independent of the GOST config helpers.
+    return json.loads(vless.STATE.read_text(encoding='utf-8')) if vless.STATE.exists() else {}
+
+
+def vless_ports():
+    port = vless_state().get('port')
+    return {port} if port else set()
+
+
+def ensure_xray():
+    binary = vless.XRAY_BIN
+    if binary.exists() and vless.XRAY_VERSION in run([str(binary), 'version'], check=False).split('\n', 1)[0]:
+        return str(binary)
+    arch = ARCH.get(platform.machine())
+    if arch is None:
+        raise RuntimeError('自动安装 Xray 只支持 amd64/arm64')
+    name, digest = vless.ASSETS[arch]
+    print('下载并校验 Xray ' + vless.XRAY_VERSION)
+    with tempfile.TemporaryDirectory(prefix='cm-xray-') as folder:
+        archive = Path(folder, name)
+        download(vless.asset_url(name), archive)
+        if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
+            raise RuntimeError('Xray SHA256 校验失败，未安装')
+        with zipfile.ZipFile(archive) as z:
+            if 'xray' not in z.namelist():
+                raise RuntimeError('Xray 发行包里没有 xray 程序')
+            member = z.getinfo('xray')
+            if member.is_dir():
+                raise RuntimeError('Xray 发行包不是普通二进制文件')
+            temp = binary.with_name(binary.name + '.cm-new')
+            with z.open(member) as src, open(temp, 'wb') as out:
+                shutil.copyfileobj(src, out)
+        os.chmod(temp, 0o755)
+        os.replace(temp, binary)
+    return str(binary)
+
+
+def write_vless(config, state):
+    """Write the Xray config for the current proxies, check it, then restart the entry."""
+    services = infos(config)
+    if not services:
+        raise ValueError('VLESS 开着，却没有 SOCKS5 代理能出去；要删最后一条代理，先 cm vless off')
+    binary = ensure_xray()  # also upgrades Xray when a newer CM pins a newer version
+    vless.sync_users(state, services)
+    server_ips = [a['ip'] for a in scan()] + [read_json(SETTINGS).get('public_ip', '')]
+    atomic_write(vless.XRAY_CONFIG, json.dumps(vless.build(state, services, server_ips), ensure_ascii=False, indent=2) + '\n')
+    try:
+        run([binary, 'run', '-test', '-config', str(vless.XRAY_CONFIG)])
+    except RuntimeError:
+        raise RuntimeError('Xray 配置检查没通过，没有生效') from None
+    write_json(vless.STATE, state)
+    run(['systemctl', 'restart', vless.SERVICE])
+    time.sleep(1)
+    if not active(vless.SERVICE):
+        raise RuntimeError('VLESS 服务没起来；看原因：journalctl -u cm-xray -n 30 --no-pager')
+
+
+def vless_change(state, config, unit=False):
+    """Apply a VLESS change; on failure put files and the service back as they were."""
+    paths = (vless.STATE, vless.XRAY_CONFIG) + ((vless.XRAY_UNIT,) if unit else ())
+    old = {p: p.read_text() if p.exists() else None for p in paths}
+    running = active(vless.SERVICE)
+    try:
+        if unit:
+            atomic_write(vless.XRAY_UNIT, vless.unit_text(), 0o644)
+            run(['systemctl', 'daemon-reload'])
+        write_vless(config, state)
+        run(['systemctl', 'enable', vless.SERVICE])
+    except Exception:
+        for path, content in old.items():
+            restore(path, content)
+        run(['systemctl', 'daemon-reload'], check=False)
+        run(['systemctl', 'restart' if running else 'stop', vless.SERVICE], check=False)
+        raise
+
+
+def vless_setup(port=None, sni=None):
+    config = read_json(CONFIG, {'services': []})
+    services = infos(config)
+    if not services:
+        raise ValueError('还没有 SOCKS5 代理，VLESS 没有出口：先选 4 生成代理，或运行 cm deploy --mode vless')
+    binary = ensure_xray()
+    state = vless_state()
+    if not state.get('private_key'):
+        state['private_key'], state['public_key'] = vless.parse_keys(run([binary, 'x25519']))
+    state.setdefault('short_id', secrets.token_hex(8))
+    new_port = port or state.get('port') or vless.DEFAULT_PORT
+    if not 1 <= new_port <= 65535:
+        raise ValueError('端口必须为 1..65535')
+    reserved = {i['port'] for i in services} | {19090, read_json(SETTINGS)['port']}
+    ours = new_port == state.get('port') and active(vless.SERVICE)
+    if new_port in reserved or (not ours and new_port in occupied_ports()):
+        raise ValueError(f'端口 {new_port} 已被占用（可能是网站或别的程序）；换一个：cm vless setup --port 8443')
+    new_sni = vless.check_sni(sni or state.get('sni') or vless.DEFAULT_SNI)
+    if new_sni != state.get('sni'):
+        print('检查伪装站 ' + new_sni + ' …')
+        vless.check_target(new_sni)
+    state.update(port=new_port, sni=new_sni, enabled=True)
+    vless_change(state, config, unit=True)
+    print(f'VLESS 已开启：入口 TCP {new_port}，伪装站 {new_sni}。')
+    vless_links()
+    print(f'请在云安全组 / 防火墙放行 TCP {new_port}；脚本不改防火墙。')
+    public = [i for i in services if not vless.is_local(i)]
+    if public:
+        print(f'还有 {len(public)} 条 SOCKS5 对外开着。客户端都换成 VLESS 后，可用 cm edit 选择器 --entry local 改成只在本机。')
+
+
+def vless_links(selector=None):
+    state = vless_state()
+    if not state.get('enabled'):
+        raise ValueError('VLESS 还没开启：cm vless setup')
+    config, settings = read_json(CONFIG), read_json(SETTINGS)
+    services = [service_info(pick(config, selector))] if selector else infos(config)
+    host = settings.get('public_ip') or '<服务器公网IPv4>'
+    for info in services:
+        user_id = state.get('users', {}).get(info['name'])
+        if not user_id:
+            print(info['name'] + '：还没加进 VLESS，运行 cm vless setup')
+            continue
+        print(f'{info["name"]} | 出口 {info["ip"]}')
+        print(vless.link(state, user_id, host, f'{info["name"]} {info["ip"]}'))
+    if not settings.get('public_ip'):
+        print('没探测到公网 IPv4：cm public-ip 服务器IP 设好后再看链接')
+
+
+def vless_status():
+    state = vless_state()
+    if not state.get('private_key'):
+        print('VLESS：未部署（cm vless setup，或 cm deploy）')
+        return
+    host = read_json(SETTINGS).get('public_ip') or '<服务器公网IPv4>'
+    service = run(['systemctl', 'is-active', vless.SERVICE], check=False) if state.get('enabled') else '已停用'
+    print(f'VLESS：{service} | 入口 {host}:{state.get("port")} | 伪装站 {state.get("sni")} | 用户 {len(state.get("users", {}))} 个')
+    print(f'公钥 pbk：{state["public_key"]} | shortId：{state["short_id"]}')
+    print('完整链接里有 UUID（相当于密码）：cm vless links')
+
+
+def vless_rotate(selector):
+    state = vless_state()
+    if not state.get('enabled'):
+        raise ValueError('VLESS 还没开启：cm vless setup')
+    config = read_json(CONFIG)
+    name = service_info(pick(config, selector))['name']
+    state.setdefault('users', {})[name] = vless.new_id()
+    vless_change(state, config)
+    print('已换新 UUID，旧链接马上失效：')
+    vless_links(name)
+
+
+def vless_off():
+    state = vless_state()
+    if not state.get('private_key'):
+        print('VLESS 没有部署')
+        return
+    run(['systemctl', 'disable', '--now', vless.SERVICE], check=False)
+    state['enabled'] = False
+    write_json(vless.STATE, state)
+    print('VLESS 已停用；密钥和 UUID 都留着，cm vless setup 重新开启后链接不变。')
+    local = [i for i in infos(read_json(CONFIG, {'services': []})) if vless.is_local(i)]
+    if local:
+        print(f'注意：{len(local)} 条 SOCKS5 只在本机监听，现在外面连不上；要对外用：cm edit 选择器 --entry ipv4')
+
+
+def deploy(mode, yes=False):
+    """all: SOCKS5 + VLESS; socks5: SOCKS5 only; vless: SOCKS5 kept on 127.0.0.1, only VLESS is public."""
+    config = read_json(CONFIG, {'services': []})
+    managed = infos(config)
+    if not managed:
+        print('还没有代理：按本机现有 IP 生成' + ('（只在本机监听，经 VLESS 出去）' if mode == 'vless' else ''))
+        generate(parser().parse_args(['generate'] + (['--entry', 'local'] if mode == 'vless' else [])))
+        if mode != 'socks5':
+            vless_setup()
+        return
+    public = [i for i in managed if not vless.is_local(i)]
+    if mode == 'vless' and public:
+        print(f'只部署 VLESS：已有 {len(public)} 条 SOCKS5 对外开着，会改成只在本机监听，外面只能经 VLESS 连。')
+        print('还在直接用 SOCKS5 的客户端会断开。只想补上 VLESS、SOCKS5 照旧，请选一键部署（--mode all）。')
+        if not yes:
+            if not sys.stdin.isatty():
+                raise ValueError('需要确认：确认无误后加 --yes 再运行')
+            if input('确认改成只在本机？输入 yes：').strip() != 'yes':
+                raise ValueError('已取消，没有改动')
+    if mode in ('socks5', 'all'):
+        print(f'已有 {len(managed)} 条 SOCKS5 代理，保持不变（新 IP 用 cm generate 补充）。')
+    if mode == 'socks5':
+        return
+    # VLESS first: if it can't come up, the existing SOCKS5 stays reachable.
+    vless_setup()
+    if mode == 'vless' and public:
+        names = {i['name'] for i in public}
+        for service in config['services']:
+            if service.get('name') in names:
+                service['addr'] = '127.0.0.1:' + str(service_info(service)['port'])
+        apply_config(config)
+        print(f'{len(public)} 条 SOCKS5 已改成只在本机监听；VLESS 链接不变。')
 
 
 def traffic(month=None, ip=None):
@@ -542,7 +770,15 @@ def status():
     print('CM ' + VERSION)
     print('GOST：' + run(['systemctl', 'is-active', 'gost'], check=False))
     print('监控：' + run(['systemctl', 'is-active', 'cm-monitor'], check=False))
-    print(run(['systemctl', 'show', 'gost', 'cm-monitor', '-p', 'Id', '-p', 'MemoryCurrent', '-p', 'CPUUsageNSec'], check=False))
+    print('VLESS：' + vless_brief())
+    print(run(['systemctl', 'show', 'gost', 'cm-monitor', vless.SERVICE, '-p', 'Id', '-p', 'MemoryCurrent', '-p', 'CPUUsageNSec'], check=False))
+
+
+def vless_brief():
+    state = vless_state()
+    if not state.get('enabled'):
+        return '已停用' if state.get('private_key') else '未部署'
+    return run(['systemctl', 'is-active', vless.SERVICE], check=False)
 
 
 def parser():
@@ -558,14 +794,15 @@ def parser():
     sub = subs.add_parser('generate')
     sub.add_argument('--v4', choices=['keep', 'fixed', 'random'], default='keep')
     sub.add_argument('--v6', choices=['sequential', 'random'], default='sequential')
-    sub.add_argument('--entry', choices=['ipv4', 'ipv6'], default='ipv6')
+    sub.add_argument('--entry', choices=['ipv4', 'ipv6', 'local'], default='ipv6',
+                     help='local：只在本机监听，外面经 VLESS 连')
     sub.add_argument('--shared', action='store_true', help='交互输入共用账号密码；默认每条随机')
     sub.add_argument('--reset', action='store_true', help='重新生成托管代理；默认只补充缺失 IP')
     sub = subs.add_parser('edit')
     sub.add_argument('selector')
     sub.add_argument('--port', type=int)
     sub.add_argument('--source')
-    sub.add_argument('--entry', choices=['ipv4', 'ipv6'])
+    sub.add_argument('--entry', choices=['ipv4', 'ipv6', 'local'])
     sub.add_argument('--username')
     sub.add_argument('--password', action='store_true', help='交互输入，不通过命令参数传密码')
     sub = subs.add_parser('delete')
@@ -587,6 +824,14 @@ def parser():
     sub.add_argument('ip', nargs='?')
     sub = subs.add_parser('service')
     sub.add_argument('action', choices=['start', 'stop', 'restart'])
+    sub = subs.add_parser('vless', help='VLESS + REALITY 加密入口')
+    sub.add_argument('action', nargs='?', choices=['status', 'setup', 'links', 'rotate', 'off'], default='status')
+    sub.add_argument('selector', nargs='?', help='links / rotate 用：服务名、端口或出口 IP')
+    sub.add_argument('--port', type=int, help='入口端口，默认 443')
+    sub.add_argument('--sni', help='伪装站域名，默认 ' + vless.DEFAULT_SNI)
+    sub = subs.add_parser('deploy', help='一键部署：all = SOCKS5 + VLESS，socks5，vless')
+    sub.add_argument('--mode', choices=['all', 'socks5', 'vless'], default='all')
+    sub.add_argument('--yes', action='store_true', help='只部署 VLESS 时，确认把对外的 SOCKS5 改成只在本机')
     return p
 
 
@@ -641,6 +886,21 @@ def dispatch(args):
             finally:
                 db.close()
         run(['systemctl', args.action, 'gost'])
+    elif cmd == 'vless':
+        if args.action == 'setup':
+            vless_setup(args.port, args.sni)
+        elif args.action == 'links':
+            vless_links(args.selector)
+        elif args.action == 'rotate':
+            if not args.selector:
+                raise ValueError('要换哪一条？cm vless rotate 服务名/端口/IP')
+            vless_rotate(args.selector)
+        elif args.action == 'off':
+            vless_off()
+        else:
+            vless_status()
+    elif cmd == 'deploy':
+        deploy(args.mode, args.yes)
     else:
         menu()
 
@@ -659,9 +919,10 @@ def menu():
     while True:
         print('\n' + '=' * 58)
         print(' CM · GOST 管理面板  ' + VERSION)
-        print(' GOST：%s   监控：%s' % (run(['systemctl', 'is-active', 'gost'], False), run(['systemctl', 'is-active', 'cm-monitor'], False)))
+        print(' GOST：%s   监控：%s   VLESS：%s' % (run(['systemctl', 'is-active', 'gost'], False),
+                                              run(['systemctl', 'is-active', 'cm-monitor'], False), vless_brief()))
         print(' 流量周期起始日：每月 %d 日' % read_json(SETTINGS).get('cycle_day', 1))
-        print(' 1. 查看代理配置     2. 显示完整代理地址\n 3. 扫描本机 IP      4. 生成 / 补充代理\n 5. 修改指定代理     6. 删除指定代理\n 7. 每 IP 周期流量   8. 查询页面 / API 地址\n 9. 配置查询端口    10. 测试代理出口\n11. 启停 GOST       12. 状态与资源占用\n13. 设置周期起始日  14. 旧版整月流量\n 0. 退出')
+        print(' 1. 查看代理配置     2. 显示完整代理地址\n 3. 扫描本机 IP      4. 生成 / 补充代理\n 5. 修改指定代理     6. 删除指定代理\n 7. 每 IP 周期流量   8. 查询页面 / API 地址\n 9. 配置查询端口    10. 测试代理出口\n11. 启停 GOST       12. 状态与资源占用\n13. 设置周期起始日  14. 旧版整月流量\n15. VLESS 加密入口  16. 一键部署\n 0. 退出')
         try:
             choice = input('请选择：').strip()
             if choice == '0':
@@ -679,13 +940,13 @@ def menu():
                     options += ['--reset']
                 options += ['--v4', input('IPv4 keep/fixed/random [keep]：').strip() or 'keep']
                 options += ['--v6', input('IPv6 sequential/random [sequential]：').strip() or 'sequential']
-                options += ['--entry', input('IPv6 的入口 ipv6/ipv4 [ipv6]：').strip() or 'ipv6']
+                options += ['--entry', input('入口 ipv6/ipv4/local（local = 只在本机，经 VLESS 连）[ipv6]：').strip() or 'ipv6']
                 if input('共用账号密码？yes；默认每条随机：') == 'yes':
                     options += ['--shared']
                 dispatch(parser().parse_args(options))
             elif choice == '5':
                 options = ['edit', input('服务名/端口/IP：').strip()]
-                for flag, prompt in [('--port', '新端口'), ('--source', '本机出口 IP'), ('--entry', '入口 ipv4/ipv6'), ('--username', '用户名')]:
+                for flag, prompt in [('--port', '新端口'), ('--source', '本机出口 IP'), ('--entry', '入口 ipv4/ipv6/local'), ('--username', '用户名')]:
                     value = input(prompt + '（留空保留）：').strip()
                     if value:
                         options += [flag, value]
@@ -715,6 +976,29 @@ def menu():
                 configure_cycle(int(input('每月几号开始？1..31：').strip()))
             elif choice == '14':
                 legacy()
+            elif choice == '15':
+                vless_status()
+                sub = input('1 部署 / 更新   2 显示完整链接   3 给某条代理换 UUID   4 停用   0 返回：').strip()
+                if sub == '1':
+                    options = ['vless', 'setup']
+                    port = input('入口端口（留空保留；第一次默认 443）：').strip()
+                    if port:
+                        options += ['--port', port]
+                    sni = input('伪装站域名（留空保留；第一次默认 %s）：' % vless.DEFAULT_SNI).strip()
+                    if sni:
+                        options += ['--sni', sni]
+                    dispatch(parser().parse_args(options))
+                elif sub == '2':
+                    vless_links()
+                elif sub == '3':
+                    vless_rotate(input('服务名/端口/IP：').strip())
+                elif sub == '4' and input('停用 VLESS？输入 yes：') == 'yes':
+                    vless_off()
+            elif choice == '16':
+                print(DEPLOY_CHOICES)
+                mode = DEPLOY_MODES.get(input('请选择 [1]，0 返回：').strip() or '1')
+                if mode:
+                    deploy(mode)
         except (ValueError, RuntimeError, OSError) as exc:
             print('操作失败：' + str(exc))
         except SystemExit:
