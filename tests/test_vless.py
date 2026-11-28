@@ -195,6 +195,81 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(addrs, ['127.0.0.1:41101', '127.0.0.1:41121', '127.0.0.1:41122'])
 
 
+def load_scan_sni():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('scan_sni', Path(__file__).resolve().parents[1] / 'scan-sni.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class PickTests(unittest.TestCase):
+    def test_scan_results_become_candidates(self):
+        scan = load_scan_sni()
+        rows = [dict(IP='216.167.51.1', CERT_DOMAIN='self.example.com', CERT_ISSUER='"DigiCert Inc"'),
+                dict(IP='216.167.51.7', CERT_DOMAIN='hy2.znull.top', CERT_ISSUER='"ZeroSSL"'),
+                dict(IP='216.167.51.8', CERT_DOMAIN='node.example.net', CERT_ISSUER="Let's Encrypt"),
+                dict(IP='216.167.51.9', CERT_DOMAIN='shop.example.org', CERT_ISSUER="Let's Encrypt"),
+                dict(IP='216.167.51.10', CERT_DOMAIN='*.Example.COM', CERT_ISSUER='"DigiCert Inc"'),
+                dict(IP='216.167.51.11', CERT_DOMAIN='216.167.51.11', CERT_ISSUER='"x"'),
+                dict(IP='216.167.51.9', CERT_DOMAIN='shop.example.org', CERT_ISSUER="Let's Encrypt")]
+        found = scan.candidates(rows, '216.167.51.1')
+        self.assertEqual([(ip, d) for ip, d, _ in found],
+                         [('216.167.51.10', 'example.com'), ('216.167.51.10', 'www.example.com'), ('216.167.51.9', 'shop.example.org')])
+        self.assertEqual(scan.PROXY_WORDS, vless.PROXY_WORDS)
+        self.assertEqual(scan.PROXY_LABELS, vless.PROXY_LABELS)
+
+    def test_local_dns_drops_borrowed_certificates_unless_fake_ip(self):
+        scan = load_scan_sni()
+        found = [('216.167.51.8', 'www.cloudflare.com', 'Google Trust Services'),
+                 ('216.167.51.81', 'site.example.xyz', "Let's Encrypt")]
+        real = {'www.cloudflare.com': '104.16.124.96', 'site.example.xyz': '216.167.51.81'}
+        with patch('socket.getaddrinfo', side_effect=lambda host, *a, **k: [(2, 1, 6, '', (real[host], 443))]):
+            kept, dropped, trusted = scan.drop_borrowed(found)
+        self.assertEqual((kept, dropped, trusted), ([found[1]], 1, True))
+        with patch('socket.getaddrinfo', return_value=[(2, 1, 6, '', ('198.18.0.12', 443))]):
+            self.assertEqual(scan.drop_borrowed(found), (found, 0, False))
+
+    def test_parse_candidate(self):
+        self.assertEqual(vless.parse_candidate('216.167.51.9=Shop.Example.org'), ('216.167.51.9', 'shop.example.org'))
+        self.assertEqual(vless.parse_candidate('www.example.com'), (None, 'www.example.com'))
+        for bad in ('1.2.3=example.com', '1.2.3.4=*.example.com', '1.2.3.4='):
+            with self.assertRaises(ValueError):
+                vless.parse_candidate(bad)
+
+    def test_best_prefers_paid_ca_then_latency(self):
+        results = [dict(ok=True, domain='a.com', issuer="Let's Encrypt", ms=5),
+                   dict(ok=False, domain='b.com', issuer='DigiCert Inc', ms=1),
+                   dict(ok=True, domain='c.com', issuer='Sectigo Limited', ms=40),
+                   dict(ok=True, domain='d.com', issuer='DigiCert Inc', ms=12)]
+        self.assertEqual(vless.best_candidate(results)['domain'], 'd.com')
+        self.assertIsNone(vless.best_candidate([results[1]]))
+
+    def test_probe_rejects_a_site_whose_dns_points_elsewhere(self):
+        with patch('vless.socket.getaddrinfo', return_value=[(2, 1, 6, '', ('104.16.1.1', 443))]):
+            result = vless.probe_candidate('216.167.51.9', 'shop.example.org')
+        self.assertFalse(result['ok'])
+        self.assertIn('DNS', result['reason'])
+        self.assertIn('代理', vless.probe_candidate('216.167.51.9', 'hy2.example.org')['reason'])
+
+    def run_pick(self, results, current='www.logitech.com'):
+        state = dict(STATE, sni=current)
+        with patch('cm.vless_state', return_value=state), patch('cm.vless.probe_candidate', side_effect=results), \
+             patch('cm.vless_setup') as setup, patch('builtins.print'):
+            cm.vless_pick(['216.167.51.9=shop.example.org', '216.167.51.10=www.example.com'])
+        return setup
+
+    def test_pick_switches_to_the_best(self):
+        setup = self.run_pick([dict(ip='216.167.51.9', domain='shop.example.org', ok=True, reason='', ms=3, issuer="Let's Encrypt"),
+                               dict(ip='216.167.51.10', domain='www.example.com', ok=True, reason='', ms=9, issuer='DigiCert Inc')])
+        setup.assert_called_once_with(sni='www.example.com')
+
+    def test_pick_keeps_current_when_nothing_passes(self):
+        setup = self.run_pick([dict(ip='216.167.51.9', domain='shop.example.org', ok=False, reason='首页回 404', ms=None, issuer=''),
+                               dict(ip='216.167.51.10', domain='www.example.com', ok=False, reason='连不上 443', ms=None, issuer='')])
+        setup.assert_not_called()
+
+
 class ApplyTests(unittest.TestCase):
     def test_gost_change_resyncs_vless_and_failure_restores_both(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -592,7 +592,48 @@ def vless_status():
     service = run(['systemctl', 'is-active', vless.SERVICE], check=False) if state.get('enabled') else '已停用'
     print(f'VLESS：{service} | 入口 {host}:{state.get("port")} | 伪装站 {state.get("sni")} | 用户 {len(state.get("users", {}))} 个')
     print(f'公钥 pbk：{state["public_key"]} | shortId：{state["short_id"]}')
+    if state.get('enabled'):
+        try:
+            vless.check_target(state['sni'])
+            print(f'伪装站 {state["sni"]}：正常')
+        except ValueError as exc:
+            # REALITY needs the camouflage site reachable from here, or every connection fails.
+            print(f'伪装站有问题：{exc}；VLESS 可能连不上')
     print('完整链接里有 UUID（相当于密码）：cm vless links')
+
+
+def vless_pick(texts):
+    """Try the candidates from scan-sni.py (run on your own computer) and switch to the best one."""
+    state = vless_state()
+    if not state.get('enabled'):
+        raise ValueError('VLESS 还没开启：先 cm vless setup')
+    if not texts:
+        host = read_json(SETTINGS).get('public_ip') or '服务器IP'
+        print('先在自己电脑上扫描（官方建议别在服务器上扫）：')
+        print('  python scan-sni.py ' + host)
+        print('它会打出一行 cm vless pick …，贴回这里运行。scan-sni.py 在仓库根目录。')
+        return
+    try:
+        candidates = [vless.parse_candidate(t) for t in texts]
+    except ValueError:
+        raise ValueError('候选格式是 IP=域名（scan-sni.py 打出来的那一行原样贴过来）') from None
+    print(f'从这台服务器逐个检查 {len(candidates)} 个候选…')
+    results = []
+    for ip, domain in candidates:
+        r = vless.probe_candidate(ip, domain)
+        results.append(r)
+        print(f'  {domain:40} ' + (f'可用  {r["ms"]} ms  {r["issuer"]}' if r['ok'] else '不用：' + r['reason']))
+    best = vless.best_candidate(results)
+    if not best:
+        print(f'都不合格，伪装站保持 {state.get("sni")} 不变。')
+        return
+    if best['domain'] == state.get('sni'):
+        print(f'现在用的 {best["domain"]} 就是最合适的，不用换。')
+        return
+    print(f'选中 {best["domain"]}（{best["ip"] or "按 DNS"}，{best["ms"]} ms，{best["issuer"]}）。')
+    print('换伪装站后链接里的 sni 会变，客户端要重新导入下面的新链接。')
+    vless_setup(sni=best['domain'])
+    print(f'这个站以后打不开了，VLESS 也会连不上；到时换回：cm vless setup --sni {vless.DEFAULT_SNI}')
 
 
 def vless_rotate(selector):
@@ -825,8 +866,9 @@ def parser():
     sub = subs.add_parser('service')
     sub.add_argument('action', choices=['start', 'stop', 'restart'])
     sub = subs.add_parser('vless', help='VLESS + REALITY 加密入口')
-    sub.add_argument('action', nargs='?', choices=['status', 'setup', 'links', 'rotate', 'off'], default='status')
-    sub.add_argument('selector', nargs='?', help='links / rotate 用：服务名、端口或出口 IP')
+    sub.add_argument('action', nargs='?', choices=['status', 'setup', 'links', 'rotate', 'pick', 'off'], default='status')
+    sub.add_argument('rest', nargs='*', metavar='选择器/候选',
+                     help='links / rotate：服务名、端口或出口 IP；pick：scan-sni.py 打出的 IP=域名')
     sub.add_argument('--port', type=int, help='入口端口，默认 443')
     sub.add_argument('--sni', help='伪装站域名，默认 ' + vless.DEFAULT_SNI)
     sub = subs.add_parser('deploy', help='一键部署：all = SOCKS5 + VLESS，socks5，vless')
@@ -890,11 +932,13 @@ def dispatch(args):
         if args.action == 'setup':
             vless_setup(args.port, args.sni)
         elif args.action == 'links':
-            vless_links(args.selector)
+            vless_links(args.rest[0] if args.rest else None)
         elif args.action == 'rotate':
-            if not args.selector:
+            if not args.rest:
                 raise ValueError('要换哪一条？cm vless rotate 服务名/端口/IP')
-            vless_rotate(args.selector)
+            vless_rotate(args.rest[0])
+        elif args.action == 'pick':
+            vless_pick(args.rest)
         elif args.action == 'off':
             vless_off()
         else:
@@ -978,7 +1022,8 @@ def menu():
                 legacy()
             elif choice == '15':
                 vless_status()
-                sub = input('1 部署 / 更新   2 显示完整链接   3 给某条代理换 UUID   4 停用   0 返回：').strip()
+                sub = input('1 部署 / 更新   2 显示完整链接   3 给某条代理换 UUID   4 停用\n'
+                            '5 换伪装站（贴 scan-sni.py 的扫描结果）   0 返回：').strip()
                 if sub == '1':
                     options = ['vless', 'setup']
                     port = input('入口端口（留空保留；第一次默认 443）：').strip()
@@ -994,6 +1039,9 @@ def menu():
                     vless_rotate(input('服务名/端口/IP：').strip())
                 elif sub == '4' and input('停用 VLESS？输入 yes：') == 'yes':
                     vless_off()
+                elif sub == '5':
+                    pasted = input('贴入 scan-sni.py 打出的那一行（留空看怎么扫）：').split()
+                    vless_pick([t for t in pasted if t not in ('cm', 'vless', 'pick')])
             elif choice == '16':
                 print(DEPLOY_CHOICES)
                 mode = DEPLOY_MODES.get(input('请选择 [1]，0 返回：').strip() or '1')

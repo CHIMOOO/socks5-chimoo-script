@@ -164,6 +164,7 @@ cm vless setup                # 部署 / 更新；--port 8443、--sni 域名 可
 cm vless links                # 每条代理的完整 vless:// 链接
 cm vless links 41101
 cm vless rotate 41101         # 给这一条换 UUID，旧链接马上失效
+cm vless pick IP=域名 …        # 从 scan-sni.py 的扫描结果里挑伪装站换上
 cm vless off                  # 停用；密钥和 UUID 保留
 cm edit 41101 --entry local   # SOCKS5 改成只在本机，外面只能经 VLESS 连
 ```
@@ -191,7 +192,7 @@ cm public-ip                 # 自动重新探测
 
 - **每条 SOCKS5 代理一个 VLESS 用户（UUID）**，Xray 按用户把流量交给对应的 GOST 代理。出口 IP 不变，「每 IP 周期流量」照常统计。
 - 所有代理共用一个入口端口（默认 443），用 UUID 区分。链接示例：`vless://UUID@服务器IP:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.logitech.com&fp=chrome&pbk=公钥&sid=shortId&type=tcp#名字`。v2rayN、Clash Verge（Mihomo）等能直接导入。
-- 伪装站默认 `www.logitech.com`，部署时从服务器检查它支持 TLS 1.3 和 HTTP/2；换别的用 `--sni`，要选国内打得开、和服务器同地区的大站，别用 Google、Cloudflare。
+- 伪装站默认 `www.logitech.com`，部署时从服务器检查它支持 TLS 1.3 和 HTTP/2；换别的用 `--sni`，或者按下面「挑一个离服务器近的伪装站」自动挑。别用 apple、microsoft 这类被大量代理用过的站。
 - 入口端口尽量用 443；443 被网站占了就用 `--port 8443` 之类，Xray 会提示非 443 端口更容易被封。
 - Xray 下载官方 **v26.11.9**，验证固定 SHA256 后装到 `/usr/local/bin/cm-xray`，不碰服务器上已有的 `xray`。
 - 服务 `cm-xray.service`：配置 `/etc/cm/xray.json` 只有 root 能读，由 systemd 从标准输入交给 Xray；Xray 以临时用户运行，只多一个绑定低端口的权限。不写访问日志。
@@ -200,6 +201,23 @@ cm public-ip                 # 自动重新探测
 - 只部署 VLESS 时，SOCKS5 只听 `127.0.0.1`，外面连不上。已有对外 SOCKS5 的服务器选「只部署 VLESS」，会先把 VLESS 开起来，再把 SOCKS5 改成只在本机；还在直接用 SOCKS5 的客户端会断开。只想补上 VLESS 选一键部署。
 - 脚本不改防火墙：自己在云安全组和防火墙放行入口端口；客户端都换成 VLESS 后，可以关掉 SOCKS5 端口，或 `cm edit 选择器 --entry local`。
 - UUID 相当于密码：`cm vless links` 才显示完整链接；泄露了用 `cm vless rotate` 换掉。
+
+### 挑一个离服务器近的伪装站
+
+REALITY 作者建议伪装站和服务器离得近（同机房、同网段更像，延迟也对得上）。用 XTLS 官方的 [RealiTLScanner](https://github.com/XTLS/RealiTLScanner) 扫服务器附近的 IP 找候选。它的 README 建议**在自己电脑上扫**，在云服务器上扫可能被云厂商标记，所以分两步：
+
+1. **在自己电脑上**（Windows / Linux，装了 Python 3）下载并运行 `scan-sni.py`，填服务器公网 IPv4：
+
+   ```powershell
+   Invoke-WebRequest https://raw.githubusercontent.com/CHIMOOO/socks5-chimoo-script/main/scan-sni.py -OutFile scan-sni.py
+   python scan-sni.py 216.167.51.1
+   ```
+
+   它下载官方扫描器 v0.2.3（固定 SHA256），扫服务器所在的 /24（256 个地址，几分钟），去掉服务器自己、只有 IP 的证书和像别人代理节点的域名，最后打出一行 `cm vless pick IP=域名 …`。macOS 没有官方程序：装 Go 后 `go install github.com/xtls/RealiTLScanner@v0.2.3`，再加 `--scanner 程序路径`。
+
+2. **把那一行贴到服务器上运行**（或菜单 15 → 5）。服务器逐个检查：域名的 DNS 是否指回扫到的那个 IP（排除 CDN 和别人借来的证书）、TLS 1.3 + HTTP/2、证书有效、首页是正常网页、从服务器连过去多快。付费证书的站优先，其次挑最快的，自动换上并打出新链接；都不合格就保持原样。
+
+换了伪装站，链接里的 `sni` 会变，客户端要重新导入。挑出来的多是小网站，哪天打不开了 VLESS 也会连不上：`cm vless` 会顺带检查伪装站还通不通，不通就 `cm vless setup --sni www.logitech.com` 换回来。
 
 ## 流量采集与查询
 
